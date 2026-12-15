@@ -8,10 +8,10 @@
     "analyze": "node analyze.mjs",
     "test": "node --test test/*.test.mjs"
   },
-  "dependencies": {
-    "@cursor/sdk": "^1.0.26"
-  },
   "engines": {
     "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-code": "^2.1.347"
   }
 }

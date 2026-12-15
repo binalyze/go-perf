@@ -5,7 +5,8 @@ You are auditing one Go program from its latest pprof run. History, when it exis
 **This is a read-only audit.**
 - Do not modify files, commit, push, or open a pull request.
 - Read the source before you classify a hotspot. A profile name is not enough.
-- The commit under test is `metadata.commit_sha`. Read that revision when it is set. Do not inspect later commits.
+- Your working directory is a checkout of the program's repository. Open the source there with the Read, Grep and Glob tools; you have no other tools.
+- The commit under test is `metadata.commit_sha`. The checkout should be at that revision; when its code does not match what the profile shows, say so and lower your confidence instead of guessing.
 
 ## Procedure
 
