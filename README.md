@@ -150,18 +150,29 @@ verdict is embedded in the report:
 
 ```bash
 cd ai && npm ci
-CURSOR_API_KEY=... CURSOR_CLOUD_ENV=owner/repo \
+ANTHROPIC_API_KEY=... PERF_SOURCE_DIR=/path/to/the/program/checkout \
   node analyze.mjs ../run-current/ai-input.json ../run-current/ai-analysis.json
 go-perf analyze --run-dir ../run-current --history-dir ./history --output-html report.html
 ```
 
 The audit reads the hottest stacks in this run, opens the source, and only then classifies a validated cost as a regression, an improvement, or an expected cost. History is extra evidence when older runs exist. An expected cost is reported without a fix prompt.
 
-The script uses the Cursor SDK (`@cursor/sdk`) and needs Node.js 22.13 or
-newer. `CURSOR_API_KEY` and `CURSOR_CLOUD_ENV` come from the environment;
-neither is stored in the repo. `CURSOR_CLOUD_ENV` is the cloud environment
-that can read the source, named like `owner/repo`. Set `CURSOR_MODEL_PERF` or
-`CURSOR_MODEL` to choose the model. The prompt lives in `ai/prompts/analysis.md`.
+The script runs the Claude Code CLI (`@anthropic-ai/claude-code`, installed by
+`npm ci`) once, without a prompt, and needs Node.js 22.13 or newer. The CLI
+runs inside `PERF_SOURCE_DIR`, the checkout of the audited program at the
+profiled commit, and is given only the Read, Grep and Glob tools, so it cannot
+change anything. The checkout's own Claude Code hooks and MCP servers are not
+loaded.
+
+| Variable | Meaning |
+|---|---|
+| `PERF_SOURCE_DIR` | Required. Checkout of the audited program. |
+| `ANTHROPIC_API_KEY` | Credential the CLI uses. Any other credential the Claude Code CLI accepts works too. Never stored in the repo. |
+| `CLAUDE_MODEL_PERF`, `CLAUDE_MODEL` | Model, in that order. Default `claude-opus-5-5`. |
+| `CLAUDE_TIMEOUT_MS` | Limit for the whole run. Default 20 minutes. |
+| `CLAUDE_BIN` | Use this CLI instead of the one `npm ci` installed. |
+
+The prompt lives in `ai/prompts/analysis.md`.
 
 ## 5. Jira tickets (optional)
 

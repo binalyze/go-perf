@@ -1,93 +1,161 @@
 #!/usr/bin/env node
-import { Agent, AuthenticationError, ConfigurationError, NetworkError, RateLimitError } from '@cursor/sdk';
+import { spawn, execFileSync } from 'child_process';
+import { existsSync } from 'fs';
 import { readFile, writeFile } from 'fs/promises';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const MAX_RETRIES = 3;
-const RETRY_DELAYS = [2000, 4000];
+const DEFAULT_MODEL = 'claude-opus-5-5';
+const DEFAULT_TIMEOUT_MS = 20 * 60 * 1000;
 
-const TRANSIENT_STARTUP = /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|econnreset|eai_again|socket hang up|timeout|network|connection.*failed|temporarily unavailable|rate limit|fetch failed/i;
-const NON_TRANSIENT_STARTUP = /invalid model|model .*not found|unauthorized|unauthenticated|invalid api key|\b401\b|\b403\b|permission denied/i;
-const IN_FLIGHT = /run\.(wait|stream|conversation)|\/stream/i;
+// The audit only reads. These are the only tools the CLI is given.
+const READ_ONLY_TOOLS = ['Read', 'Grep', 'Glob'];
 
 const VERDICTS = new Set(['ok', 'warning', 'regression']);
 const CONFIDENCE = new Set(['high', 'medium', 'low']);
 const SEVERITIES = new Set(['high', 'medium', 'low']);
 const CLASSES = new Set(['regression', 'improvement', 'expected']);
 
-export function isTransientStartupError(error) {
-  if (!error || typeof error !== 'object') return false;
-  if (error instanceof AuthenticationError || error instanceof ConfigurationError) return false;
-  const message = errorBlob(error);
-  if (NON_TRANSIENT_STARTUP.test(message)) return false;
-  if (error instanceof NetworkError || error instanceof RateLimitError) return true;
-  const status = error.status ?? error.cause?.status;
-  if (status === 429 || (typeof status === 'number' && status >= 500 && status <= 599)) return true;
-  return TRANSIENT_STARTUP.test(message);
-}
-
-// isStartupRetrySafe is false once the cloud run exists. Retrying then would
-// start a second agent.
-export function isStartupRetrySafe(error) {
-  if (!isTransientStartupError(error)) return false;
-  const operation = error.operation || error.cause?.operation || '';
-  const endpoint = String(error.endpoint || error.cause?.endpoint || '');
-  return !IN_FLIGHT.test(`${operation} ${endpoint}`);
-}
-
-function errorBlob(error) {
-  return [error.message, error.code, error.cause?.message, error.cause?.code].filter(Boolean).join(' ');
-}
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function addJitter(ms, maxJitterMs = 500) {
-  return ms + Math.random() * maxJitterMs;
-}
-
-export async function callAgentWithRetry(prompt, options) {
-  let lastError;
-  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-    try {
-      return await Agent.prompt(prompt, options);
-    } catch (error) {
-      lastError = error;
-      if (!isStartupRetrySafe(error) || attempt === MAX_RETRIES - 1) {
-        throw error;
-      }
-      const delay = RETRY_DELAYS[Math.min(attempt, RETRY_DELAYS.length - 1)];
-      const jitteredDelay = addJitter(delay);
-      console.error(`Transient error on attempt ${attempt + 1}/${MAX_RETRIES}: ${error.message}`);
-      console.error(`Retrying in ${Math.round(jitteredDelay)}ms...`);
-      await sleep(jitteredDelay);
-    }
-  }
-  throw lastError;
-}
-
 export function resolveModel(env = process.env) {
-  return env.CURSOR_MODEL_PERF || env.CURSOR_MODEL || 'composer-2.5';
+  return env.CLAUDE_MODEL_PERF?.trim() || env.CLAUDE_MODEL?.trim() || DEFAULT_MODEL;
 }
 
-// cursorAgentOptions follows the cloud-environment shape used by the
-// vulnerability fixer: the named cloud env is the repository the agent reads.
-export function cursorAgentOptions(env = process.env) {
-  const apiKey = env.CURSOR_API_KEY?.trim();
-  if (!apiKey) return null;
-  const cloudEnv = env.CURSOR_CLOUD_ENV?.trim();
-  const options = {
-    apiKey,
-    model: { id: resolveModel(env) },
-  };
-  if (cloudEnv) {
-    options.cloud = { env: { type: 'cloud', name: cloudEnv } };
+export function resolveTimeoutMs(env = process.env) {
+  const raw = env.CLAUDE_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_TIMEOUT_MS;
+  const ms = Number(raw);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    throw new Error(`CLAUDE_TIMEOUT_MS must be a positive number of milliseconds, got ${raw}`);
   }
-  return options;
+  return ms;
+}
+
+// resolveClaudeBin prefers CLAUDE_BIN, then the CLI that `npm ci` installed
+// next to this script, then whatever `claude` is on PATH.
+export function resolveClaudeBin(env = process.env, exists = existsSync) {
+  const override = env.CLAUDE_BIN?.trim();
+  if (override) return override;
+  const local = resolve(__dirname, 'node_modules/.bin/claude');
+  return exists(local) ? local : 'claude';
+}
+
+// claudeAgentOptions describes one read-only Claude Code run. sourceDir is the
+// checkout of the audited program; the CLI runs there so it can open the code.
+export function claudeAgentOptions(env = process.env) {
+  const sourceDir = env.PERF_SOURCE_DIR?.trim();
+  if (!sourceDir) return null;
+  return {
+    bin: resolveClaudeBin(env),
+    model: resolveModel(env),
+    sourceDir: resolve(sourceDir),
+    timeoutMs: resolveTimeoutMs(env),
+  };
+}
+
+export function claudeArgs(options) {
+  return [
+    '--print',
+    '--model', options.model,
+    '--output-format', 'json',
+    // Only the read tools exist for this run, and nothing else is ever approved.
+    '--tools', READ_ONLY_TOOLS.join(','),
+    '--allowedTools', ...READ_ONLY_TOOLS,
+    '--permission-mode', 'dontAsk',
+    // Do not run the audited repository's own hooks or MCP servers.
+    '--setting-sources', 'user',
+    '--strict-mcp-config',
+    '--no-session-persistence',
+  ];
+}
+
+// runClaude sends the prompt on stdin and returns the CLI's stdout. The CLI
+// retries transient API errors itself, so a failed run is not started again.
+export function runClaude(prompt, options, spawnFn = spawn) {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawnFn(options.bin, claudeArgs(options), {
+      cwd: options.sourceDir,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, options.timeoutMs);
+
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', error => {
+      clearTimeout(timer);
+      const hint = error.code === 'ENOENT' ? ' (run `npm ci` in ai/, or set CLAUDE_BIN)' : '';
+      reject(new Error(`could not start the Claude CLI at ${options.bin}: ${error.message}${hint}`));
+    });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (timedOut) {
+        reject(new Error(`the Claude CLI did not finish within ${options.timeoutMs} ms`));
+        return;
+      }
+      if (code !== 0) {
+        const detail = (stderr.trim() || describeCliFailure(stdout) || 'no output').slice(0, 2000);
+        reject(new Error(`the Claude CLI exited with code ${code}: ${detail}`));
+        return;
+      }
+      resolvePromise(stdout);
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(prompt);
+  });
+}
+
+function describeCliFailure(stdout) {
+  try {
+    const parsed = JSON.parse(stdout);
+    return typeof parsed.result === 'string' ? parsed.result : '';
+  } catch {
+    return stdout.trim();
+  }
+}
+
+// parseCliResult reads the single JSON object `--output-format json` prints.
+export function parseCliResult(stdout) {
+  let parsed;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch (error) {
+    throw new Error(`the Claude CLI did not print JSON: ${error.message}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('the Claude CLI did not print a JSON object');
+  }
+  if (parsed.is_error) {
+    throw new Error(`the Claude run failed (${parsed.api_error || parsed.subtype || 'error'}): ${String(parsed.result || '').slice(0, 2000)}`);
+  }
+  return parsed;
+}
+
+// headMismatch returns a warning when sourceDir is a git checkout of another
+// commit than the one that was profiled. The audit must read the tested code.
+export function headMismatch(sourceDir, commitSha, revParse = defaultRevParse) {
+  if (!commitSha) return '';
+  let head;
+  try {
+    head = revParse(sourceDir);
+  } catch {
+    return '';
+  }
+  if (!head || head.startsWith(commitSha) || commitSha.startsWith(head)) return '';
+  return `PERF_SOURCE_DIR is at ${head}, but the profiled commit is ${commitSha}`;
+}
+
+function defaultRevParse(sourceDir) {
+  return execFileSync('git', ['-C', sourceDir, 'rev-parse', 'HEAD'], {
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
 }
 
 export function normalizeResponseToText(response) {
@@ -118,10 +186,10 @@ export function normalizeResponseToText(response) {
         return textParts.join('\n');
       }
     }
-    throw new Error(`Unexpected response shape from Agent.prompt. Expected string or object with result/text/content/messages, got: ${JSON.stringify(Object.keys(response))}`);
+    throw new Error(`Unexpected response shape from Claude. Expected string or object with result/text/content/messages, got: ${JSON.stringify(Object.keys(response))}`);
   }
 
-  throw new Error(`Unexpected response type from Agent.prompt: ${typeof response}`);
+  throw new Error(`Unexpected response type from Claude: ${typeof response}`);
 }
 
 export function extractJsonArtifact(text) {
@@ -192,30 +260,38 @@ async function main() {
   }
 
   const [inputPath, outputPath] = args;
-  const options = cursorAgentOptions();
+  const options = claudeAgentOptions();
   if (!options) {
-    console.error('Error: CURSOR_API_KEY environment variable is required');
+    console.error('Error: PERF_SOURCE_DIR is required: the checkout of the audited program, so Claude can read the source');
     process.exit(1);
   }
-  if (!options.cloud) {
-    console.error('Error: CURSOR_CLOUD_ENV is required (for example owner/repo) so the agent can read the source');
+  if (!existsSync(options.sourceDir)) {
+    console.error(`Error: PERF_SOURCE_DIR does not exist: ${options.sourceDir}`);
     process.exit(1);
   }
 
   console.log('Reading AI input...');
   const aiInput = JSON.parse(await readFile(inputPath, 'utf-8'));
 
+  const mismatch = headMismatch(options.sourceDir, aiInput?.metadata?.commit_sha);
+  if (mismatch) {
+    console.warn(`Warning: ${mismatch}`);
+  }
+
   console.log('Loading prompt template...');
   const promptTemplate = await readFile(resolve(__dirname, 'prompts/analysis.md'), 'utf-8');
   const prompt = promptTemplate.replace('{{AI_INPUT_JSON}}', JSON.stringify(aiInput, null, 2));
 
-  console.log(`Calling Cursor Agent (model: ${options.model.id}, cloud: ${options.cloud.env.name})...`);
-  const response = await callAgentWithRetry(prompt, options);
+  console.log(`Calling Claude (model: ${options.model}, source: ${options.sourceDir})...`);
+  const result = parseCliResult(await runClaude(prompt, options));
+  if (typeof result.total_cost_usd === 'number') {
+    console.log(`Claude run: ${result.num_turns ?? '?'} turns, $${result.total_cost_usd.toFixed(4)}`);
+  }
 
   console.log('Parsing AI response...');
-  const responseText = normalizeResponseToText(response);
+  const responseText = normalizeResponseToText(result);
   if (!responseText || responseText.trim() === '') {
-    throw new Error('Agent.prompt returned empty text');
+    throw new Error('Claude returned empty text');
   }
 
   const analysis = validateAnalysis(extractJsonArtifact(responseText));
